@@ -5,6 +5,7 @@ services:
       dockerfile: Dockerfile
       args:
         WITH_ML: "${WITH_ML:-0}"     # 0=core deterministik, 1=+model HF (whisper/CLIP)
+        ASR_MODEL: "${ASR_MODEL:-small}"  # di-bake ke image kalau WITH_ML=1 (lihat bake_models.py)
     container_name: viral_analyzer
     restart: unless-stopped
     ports:
@@ -13,7 +14,7 @@ services:
       # Path DI DALAM container tempat app membaca video. Tetap /data/input; jangan
       # atur lewat .env — sumber HOST diatur terpisah via VIRAL_ANALYZER_HOST_INPUT_DIR.
       VIRAL_ANALYZER_INPUT_DIR: /data/input
-      ASR_MODEL: "${ASR_MODEL:-base}"
+      ASR_MODEL: "${ASR_MODEL:-small}"
       CLIP_MODEL: "${CLIP_MODEL:-openai/clip-vit-base-patch32}"
     volumes:
       # Sumber HOST (default ./data/input) -> /data/input (read-only) di dalam container.

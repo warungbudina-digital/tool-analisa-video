@@ -12,8 +12,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # 0 = core deterministik (ringan); 1 = + model HF (whisper/CLIP) di-bake
 ARG WITH_ML=0
+# Ukuran model whisper DI-BAKE (dibaca bake_models.py) -- SATU sumber kebenaran
+# dgn ASR_MODEL runtime (docker-compose environment:), bukan dua tempat
+# terpisah tak sinkron spt sebelumnya (base hardcode di sini, override cuma
+# kena di runtime asr.py -- download dadakan tiap kali container baru).
+ARG ASR_MODEL=small
 ENV HF_HOME=/app/models_cache \
     WHISPER_DIR=/app/models_cache/whisper \
+    ASR_MODEL=${ASR_MODEL} \
     HF_HUB_OFFLINE=1 \
     TRANSFORMERS_OFFLINE=1 \
     PYTHONUNBUFFERED=1
