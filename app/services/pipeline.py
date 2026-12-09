@@ -87,6 +87,8 @@ def analyze(video_path: str, run_asr: bool | None = None,
         ))
         prev_end = sc.end
     timings["scenes_loop"] = _ms(t)
+    if do_sem and semantic.had_classify_error():
+        warnings.append("semantic_classify_failed")
 
     subtitle_segments = []
     subtitle_style = SubtitleStyle()

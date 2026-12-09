@@ -16,22 +16,33 @@ EMOTION_LABELS = ["neutral face", "happy face", "surprised face", "angry face",
                   "sad face", "excited face"]
 MEME_LABELS = ["reaction meme", "text meme", "not a meme"]
 
-# Template prompt CLIP zero-shot -- label mentah ("dancing") biasanya di bawah performa
-# CLIP dibanding ditempel ke kalimat natural (metodologi official OpenAI CLIP zero-shot
-# eval). Hanya mengubah teks yg dilihat model; KEY yg dikembalikan classify_scene() tetap
-# string label asli di atas (kontrak hilir tak berubah).
+# Template prompt CLIP zero-shot -- metodologi official OpenAI CLIP zero-shot eval
+# (label mentah vs ditempel ke kalimat natural). Hanya mengubah teks yg dilihat
+# model; KEY yg dikembalikan classify_scene() tetap string label asli di atas
+# (kontrak hilir tak berubah). DIPAKAI utk semantic+emotion saja -- uji nyata
+# 2026-12-09 (6 frame stok Pexels, lihat memory project_viral_analyzer utk tabel
+# lengkap) nunjukkan utk MEME_LABELS (cuma 3 kelas) template justru MENAIKKAN
+# confidence 3 jawaban SALAH "reaction meme" pada foto non-meme biasa (0.43->0.55,
+# 0.61->0.71, 0.57->0.75) sementara jawaban benar "not a meme" turun/flat -- bias
+# sistematis ke kelas itu, bukan perbaikan. meme tetap pakai label mentah.
 _PROMPT_TEMPLATE = "a photo of {}."
+_USE_TEMPLATE = {"semantic": True, "emotion": True, "meme": False}
 
 # Ambang confidence (softmax top-1) per label-set -- di bawah ambang -> "unknown"
 # (sudah first-class value di hilir, lihat stock_common.SEMANTIC_QUERY_MAP /
 # footage_audit.py). Baseline tebak-acak = 1/N kelas (semantic 1/13=.077,
-# emotion 1/6=.167, meme 1/3=.333). Kalibrasi 2026-12-09 thd 6 frame stok nyata
-# (Pexels, 1 per label semantic berbeda, lihat memory project_viral_analyzer utk
-# metodologi+angka mentah): ambang diset cukup di atas baseline acak tapi di bawah
-# SEMUA confidence benar yg teramati di sampel itu, supaya tak menolak jawaban yg
-# sebetulnya benar. CATATAN: ini menyaring jawaban "model ragu" (distribusi nyaris
-# rata), BUKAN jawaban "model yakin tapi salah" -- limitasi akurasi model itu
-# sendiri (lihat GOTCHA ViT-B/32 di memory), bukan sesuatu yg bisa difilter ambang.
+# emotion 1/6=.167, meme 1/3=.333). SANITY-CHECK (BUKAN kalibrasi penuh) 2026-12-09
+# thd 6 frame stok nyata (Pexels, landscape only, 1 per label semantic berbeda --
+# tabel lengkap di memory project_viral_analyzer): nilai berikut dipilih di atas
+# baseline acak dgn margin, TAPI sampel itu cuma menyentuh 1 nilai confidence utk
+# emotion (0.30, pas di tepi ambang) dan TAK PERNAH mendekati ambang semantic/meme
+# (confidence benar yg teramati selalu jauh di atas 0.22/0.45) -- jadi ambang ini
+# adalah default masuk-akal yg tak merusak sampel kecil itu, BUKAN hasil kalibrasi
+# sistematis (beda dari pola whisper _RUN_MIN_LEN yg dikalibrasi penuh thd data
+# nyata). CATATAN: ambang ini cuma menyaring jawaban "model ragu" (distribusi
+# nyaris rata), BUKAN jawaban "model yakin tapi salah" -- itu limitasi akurasi
+# model sendiri (lihat GOTCHA ViT-B/32 confidently-wrong di memory), tak bisa
+# difilter ambang berapa pun.
 _SEM_MIN_CONF = float(os.getenv("CLIP_SEM_MIN_CONF", "0.22"))
 _EMO_MIN_CONF = float(os.getenv("CLIP_EMO_MIN_CONF", "0.30"))
 _MEME_MIN_CONF = float(os.getenv("CLIP_MEME_MIN_CONF", "0.45"))
@@ -39,6 +50,7 @@ _MEME_MIN_CONF = float(os.getenv("CLIP_MEME_MIN_CONF", "0.45"))
 _clip = None
 _proc = None
 _load_failed = False
+_had_classify_error = False
 _text_cache: dict = {}
 
 
@@ -69,6 +81,15 @@ def available() -> bool:
     return m is not None
 
 
+def had_classify_error() -> bool:
+    """True kalau ADA panggilan classify_scene() yg benar2 gagal (exception
+    runtime, mis. OOM/corrupt frame) sejak start proses -- beda dari 'unknown'
+    normal (confidence rendah/wajah absen/model absen), yg bukan kegagalan.
+    Dicek pipeline.py sekali per analyze() utk masuk warnings (bedakan nol dari
+    gagal mengukur)."""
+    return _had_classify_error
+
+
 def _text_features(name: str, labels: list[str]):
     """Embedding teks (ter-normalisasi) per label-set -- statis (tak tergantung
     frame), dihitung sekali lalu di-cache per proses worker."""
@@ -77,7 +98,8 @@ def _text_features(name: str, labels: list[str]):
     import torch
 
     model, proc = _load_clip()
-    prompts = [_PROMPT_TEMPLATE.format(l) for l in labels]
+    use_tmpl = _USE_TEMPLATE.get(name, True)
+    prompts = [_PROMPT_TEMPLATE.format(l) for l in labels] if use_tmpl else list(labels)
     inputs = proc(text=prompts, return_tensors="pt", padding=True)
     with torch.no_grad():
         emb = model.get_text_features(**inputs)
@@ -123,6 +145,7 @@ def classify_scene(image_bgr, has_face: bool = True) -> dict:
     'unknown' kalau: model absen, ATAU confidence top-1 di bawah ambang per
     label-set, ATAU (utk emotion) tak ada wajah terdeteksi di scene (emosi
     tanpa wajah = noise, bukan sinyal -- lihat caller faces.analyze_framing)."""
+    global _had_classify_error
     if image_bgr is None or not available():
         return {"semantic": "unknown", "emotion": "unknown", "meme": "unknown"}
     try:
@@ -140,5 +163,6 @@ def classify_scene(image_bgr, has_face: bool = True) -> dict:
             "meme": meme_label if meme_conf >= _MEME_MIN_CONF else "unknown",
         }
     except Exception as e:
+        _had_classify_error = True
         print(f"[semantic] classify_scene gagal: {e!r}", file=sys.stderr)
         return {"semantic": "unknown", "emotion": "unknown", "meme": "unknown"}
