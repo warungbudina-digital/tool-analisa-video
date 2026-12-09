@@ -69,7 +69,7 @@ def analyze(video_path: str, run_asr: bool | None = None,
         if do_sem:
             mid = grab_frames(video_path, [(sc.start + sc.end) / 2.0], max_w=480)
             if mid:
-                sem = semantic.classify_scene(mid[0][2])
+                sem = semantic.classify_scene(mid[0][2], has_face=bool(fr["faces"]))
 
         hook = hook_mod.hook_strength(
             index=i, duration=sc.duration, motion=mot["motion"], rms=rms,

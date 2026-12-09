@@ -6,6 +6,7 @@ services:
       args:
         WITH_ML: "${WITH_ML:-0}"     # 0=core deterministik, 1=+model HF (whisper/CLIP)
         ASR_MODEL: "${ASR_MODEL:-small}"  # di-bake ke image kalau WITH_ML=1 (lihat bake_models.py)
+        CLIP_MODEL: "${CLIP_MODEL:-openai/clip-vit-base-patch32}"  # idem, WAJIB build arg jg (bukan cuma environment: di bawah) spy benar ter-bake
     container_name: viral_analyzer
     restart: unless-stopped
     ports:

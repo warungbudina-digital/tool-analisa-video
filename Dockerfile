@@ -17,9 +17,16 @@ ARG WITH_ML=0
 # terpisah tak sinkron spt sebelumnya (base hardcode di sini, override cuma
 # kena di runtime asr.py -- download dadakan tiap kali container baru).
 ARG ASR_MODEL=small
+# Sama alasan ASR_MODEL di atas: dulu CLIP_MODEL CUMA ada di docker-compose
+# environment: (runtime), TAK pernah sampai ke bake_models.py (build-time) --
+# ganti var itu di .env kelihatannya "aktif" tapi diam-diam nol efek (model yg
+# ter-bake offline ke image TETAP default lama), baru ketahuan kalau container
+# gagal start model (HF_HUB_OFFLINE=1 tak bisa unduh model lain saat runtime).
+ARG CLIP_MODEL=openai/clip-vit-base-patch32
 ENV HF_HOME=/app/models_cache \
     WHISPER_DIR=/app/models_cache/whisper \
     ASR_MODEL=${ASR_MODEL} \
+    CLIP_MODEL=${CLIP_MODEL} \
     HF_HUB_OFFLINE=1 \
     TRANSFORMERS_OFFLINE=1 \
     PYTHONUNBUFFERED=1
