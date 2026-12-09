@@ -23,6 +23,13 @@ _STOPWORDS_ID = {
     "agar", "supaya", "hingga", "sampai", "ketika", "saat", "waktu",
     "orang", "hal", "cara", "banyak", "sedikit", "lebih", "paling", "sama",
     "sekali", "sungguh", "amat", "terlalu",
+    # kosakata framing-pihak-ketiga ir_to_vn.py (rewrite_segments_gemini
+    # mengubah klaim orang-pertama jadi "menurut video ini...", "sumber ini
+    # menyebut...") -- bukan stopword linguistik biasa, tapi kalau tak
+    # disaring kata2 ini JADI kandidat di HAMPIR SEMUA scene pasca-rewrite
+    # (nol wujud visual, bukan representasi konten asli).
+    "video", "menurut", "sumber", "menyebut", "tersebut", "pembuat",
+    "kreator", "konten", "channel",
 }
 _STOPWORDS_EN = {
     "the", "a", "an", "is", "are", "was", "were", "be", "been", "being",

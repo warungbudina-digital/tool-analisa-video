@@ -99,3 +99,31 @@ class AnalyzeResponse(BaseModel):
     # dikenal secara default -- analyzer versi lama tanpa field ini tak akan error,
     # tapi respons JUGA tak akan punya key ini sama sekali, itu sinyalnya).
     language_used: str | None = None
+
+
+# ── rescore keyword-highlight thd teks SUDAH-ditulis-ulang Gemini ──
+# (ir_to_vn.py merewrite subtitle SETELAH /analyze selesai -- highlighted_word
+# asli dihitung thd transkrip whisper SEBELUM rewrite, jadi kata itu bisa tak
+# lagi cocok dgn naskah final. Endpoint ini re-skor candidate dari teks BARU
+# thd frame yg SAMA, selama video masih ada di /data/input -- lihat
+# orchestrator.py cleanup() terjadi SETELAH ir_to_vn.py, jadi video terjamin
+# masih ada saat dipanggil.)
+class RescoreScene(BaseModel):
+    start: float
+    end: float
+    text: str  # subtitle (SUDAH ditulis ulang) yg overlap scene ini, sudah digabung caller
+
+
+class RescoreKeywordsRequest(BaseModel):
+    video_path: str
+    scenes: list[RescoreScene]
+
+
+class RescoreKeywordsResult(BaseModel):
+    highlighted_word: str | None = None
+    highlighted_word_conf: float | None = None
+
+
+class RescoreKeywordsResponse(BaseModel):
+    results: list[RescoreKeywordsResult]
+    warnings: list[str] = Field(default_factory=list)
