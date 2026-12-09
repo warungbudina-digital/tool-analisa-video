@@ -47,10 +47,24 @@ _SEM_MIN_CONF = float(os.getenv("CLIP_SEM_MIN_CONF", "0.22"))
 _EMO_MIN_CONF = float(os.getenv("CLIP_EMO_MIN_CONF", "0.30"))
 _MEME_MIN_CONF = float(os.getenv("CLIP_MEME_MIN_CONF", "0.45"))
 
+# best_matching_word(): kandidat per scene BERUBAH-UBAH (bukan label tetap
+# 13/6/3) -- softmax CLIP MEMAKSA total=1 walau SEMUA kandidat sama-sama tak
+# nyambung sama gambar (makin parah kalau cuma 1 kandidat: softmax(1 angka)
+# selalu =1.0, "yakin penuh" padahal tak berarti apa-apa -- ditemukan advisor
+# SEBELUM dites, bukan cuma margin thd runner-up spt versi draft awal, itu pun
+# masih bisa gagal krn logit_scale.exp() CLIP (~100x) membesarkan selisih
+# cosine sekecil apa pun). Fix: tempel ANCHOR netral ("a photo", "something")
+# ke kandidat sebelum softmax -- kalau pemenangnya ANCHOR (bukan kandidat
+# asli), itu tanda tak ada kandidat yg benar2 menonjol dibanding "foto apa
+# saja", baru dianggap None. BELUM dikalibrasi numerik sistematis, cuma dites
+# thd beberapa frame+kalimat (lihat memory project_viral_analyzer).
+_NEUTRAL_ANCHORS = ["a photo", "something", "an abstract scene", "nothing in particular"]
+
 _clip = None
 _proc = None
 _load_failed = False
 _had_classify_error = False
+_had_keyword_error = False
 _text_cache: dict = {}
 
 
@@ -90,6 +104,25 @@ def had_classify_error() -> bool:
     return _had_classify_error
 
 
+def had_keyword_error() -> bool:
+    """Sama spt had_classify_error() tapi utk best_matching_word() -- exception
+    runtime di situ TADINYA cuma di-log ke stderr (silently jadi None, sama
+    persis dgn "tak ada kandidat yg cukup yakin"), sekarang flag terpisah biar
+    pipeline.py bisa bedakan."""
+    return _had_keyword_error
+
+
+def reset_error_flags() -> None:
+    """WAJIB dipanggil pipeline.py di AWAL tiap analyze() -- worker proses
+    BANYAK request, flag global yg tak direset bikin 1 kegagalan lampau nempel
+    jadi warning di SEMUA response sesudahnya walau request itu sendiri sukses
+    penuh (bug nyata di had_classify_error() -- baru ketahuan pas tambah
+    had_keyword_error() yg sama polanya)."""
+    global _had_classify_error, _had_keyword_error
+    _had_classify_error = False
+    _had_keyword_error = False
+
+
 def _text_features(name: str, labels: list[str]):
     """Embedding teks (ter-normalisasi) per label-set -- statis (tak tergantung
     frame), dihitung sekali lalu di-cache per proses worker."""
@@ -108,28 +141,47 @@ def _text_features(name: str, labels: list[str]):
     return emb
 
 
-def _zero_shot_all(image_bgr, label_sets: dict[str, list[str]]) -> dict[str, tuple[str, float]]:
-    """Encode gambar SEKALI lalu bandingkan ke tiap label-set -- sebelumnya tiap
-    label-set (semantic/emotion/meme) memicu forward-pass CLIP penuh terpisah
-    thd frame yg SAMA (3x kerja identik per scene, bagian termahal di pipeline
-    ini). Matematis sepadan persis dgn cara lama (diverifikasi 0 selisih argmax
-    thd 6 frame nyata, lihat memory project_viral_analyzer)."""
-    import numpy as np
-    import torch
-    from PIL import Image
-
+def encode_image(image_bgr):
+    """Embedding gambar (ter-normalisasi L2), PUBLIK -- caller (pipeline.py)
+    encode frame SEKALI lalu oper hasilnya ke classify_scene()/
+    best_matching_word() via img_emb=, supaya 1 frame tak di-encode ulang utk
+    tiap jalur CLIP yg beda (dulu bug: _encode_image lama diklaim 'sekali per
+    frame' tapi classify_scene() & best_matching_word() tetap encode sendiri2).
+    None kalau model tak tersedia ATAU encode gagal (frame korup/OOM) --
+    try/except WAJIB di sini (bukan di caller) krn pipeline.py manggil fungsi
+    ini LANGSUNG tanpa try sendiri; encode gagal tak boleh gagalkan seluruh
+    request /analyze (lihat had_classify_error, dibedakan dari 'unknown' biasa)."""
+    global _had_classify_error
     model, proc = _load_clip()
     if model is None:
-        return {name: ("unknown", 0.0) for name in label_sets}
+        return None
+    try:
+        import numpy as np
+        import torch
+        from PIL import Image
 
-    rgb = image_bgr[:, :, ::-1]
-    img = Image.fromarray(np.ascontiguousarray(rgb))
-    img_inputs = proc(images=img, return_tensors="pt")
+        rgb = image_bgr[:, :, ::-1]
+        img = Image.fromarray(np.ascontiguousarray(rgb))
+        img_inputs = proc(images=img, return_tensors="pt")
+        with torch.no_grad():
+            img_emb = model.get_image_features(**img_inputs)
+        return img_emb / img_emb.norm(p=2, dim=-1, keepdim=True)
+    except Exception as e:
+        _had_classify_error = True
+        print(f"[semantic] encode_image gagal: {e!r}", file=sys.stderr)
+        return None
+
+
+def _zero_shot_all(img_emb, label_sets: dict[str, list[str]]) -> dict[str, tuple[str, float]]:
+    """Bandingkan 1 embedding gambar (SUDAH di-encode caller) ke tiap label-set
+    TETAP (semantic/emotion/meme) -- matematis sepadan persis dgn cara lama
+    (diverifikasi 0 selisih argmax thd 6 frame nyata, lihat memory
+    project_viral_analyzer)."""
+    import torch
+
+    model, _ = _load_clip()
+    logit_scale = model.logit_scale.exp()
     with torch.no_grad():
-        img_emb = model.get_image_features(**img_inputs)
-        img_emb = img_emb / img_emb.norm(p=2, dim=-1, keepdim=True)
-        logit_scale = model.logit_scale.exp()
-
         out = {}
         for name, labels in label_sets.items():
             txt_emb = _text_features(name, labels)
@@ -140,16 +192,88 @@ def _zero_shot_all(image_bgr, label_sets: dict[str, list[str]]) -> dict[str, tup
     return out
 
 
-def classify_scene(image_bgr, has_face: bool = True) -> dict:
+def best_matching_word(candidates: list[str], image_bgr=None, *,
+                        img_emb=None) -> tuple[str, float] | None:
+    """Dari daftar kata KANDIDAT DINAMIS (mis. kata benda dari subtitle scene
+    ini -- lihat keyword_highlight.py), kembalikan kata yg paling cocok SECARA
+    VISUAL dgn frame ini menurut CLIP, atau None kalau tak ada yg cukup jelas.
+    BEDA dari classify_scene(): bukan label tetap, teks apa adanya TANPA
+    template -- tak di-cache krn kandidat beda tiap scene.
+    Terima SALAH SATU: img_emb (sudah di-encode caller, lihat encode_image())
+    ATAU image_bgr mentah (encode sendiri, dipakai caller lain spt test
+    mandiri). Pipeline.py WAJIB pakai img_emb (dibagi dgn classify_scene()).
+
+    Gerbang 'tak cukup yakin' PAKAI ANCHOR netral (_NEUTRAL_ANCHORS), BUKAN
+    cuma ambang/margin thd runner-up -- draft awal (margin vs runner-up) GAGAL
+    di 2 kasus (ditemukan advisor SEBELUM dites): (a) kandidat cuma 1 kata ->
+    softmax 1 angka SELALU =1.0, "yakin penuh" tanpa makna; (b) logit_scale
+    CLIP (~100x) membesarkan selisih cosine sekecil apapun jadi margin
+    softmax yg KELIHATAN besar walau 2 kandidat sama2 tak relevan. Dgn anchor:
+    kandidat HARUS menang lawan "ya ini cuma foto biasa" dulu, bukan cuma
+    menang lawan kandidat lain yg sama2 tak nyambung.
+
+    GOTCHA TERUKUR (2026-12-09, lihat memory project_viral_analyzer utk data
+    lengkap): anchor-gate menolak kasus EKSTRIM (1 kandidat / semua kandidat
+    seri), TAPI kalau SEMUA kandidat dlm 1 kalimat sama2 abstrak/tak ada wujud
+    visual (mis. "ekonomi dunia resesi" thd frame yg sama sekali tak
+    berhubungan), salah satu masih bisa "menang" lawan anchor dgn confidence
+    sedang (~0.27-0.30) -- diuji: cosine mentahnya (0.21) PERSIS tumpang-tindih
+    dgn cosine kandidat yg BENAR relevan (0.21-0.24, termasuk EN), jadi TAK
+    ADA ambang (cosine mentah atau softmax) yg bisa pisahkan 2 kasus ini --
+    ini batas akurasi CLIP sendiri (cosine zero-shot memang terkompresi ke
+    pita sempit terlepas dari relevansi sebenarnya), BUKAN bug yg bisa
+    diperbaiki tuning ambang. Makanya fungsi ini cocok dipakai sbg SARAN
+    (confidence ikut dikembalikan ke caller), BUKAN keputusan final -- sesuai
+    permintaan awal fitur ini (menandai, bukan memutuskan)."""
+    global _had_keyword_error
+    if not candidates or not available():
+        return None
+    if img_emb is None:
+        if image_bgr is None:
+            return None
+        img_emb = encode_image(image_bgr)
+        if img_emb is None:
+            return None
+    try:
+        import torch
+
+        model, proc = _load_clip()
+        pool = list(candidates) + _NEUTRAL_ANCHORS
+        with torch.no_grad():
+            inputs = proc(text=pool, return_tensors="pt", padding=True)
+            txt_emb = model.get_text_features(**inputs)
+            txt_emb = txt_emb / txt_emb.norm(p=2, dim=-1, keepdim=True)
+            logits = model.logit_scale.exp() * img_emb @ txt_emb.T
+            probs = logits.softmax(dim=-1)[0]
+        idx = int(probs.argmax())
+        if idx >= len(candidates):  # anchor menang -> nol kandidat yg menonjol
+            return None
+        return candidates[idx], float(probs[idx])
+    except Exception as e:
+        _had_keyword_error = True
+        print(f"[semantic] best_matching_word gagal: {e!r}", file=sys.stderr)
+        return None
+
+
+def classify_scene(image_bgr=None, *, img_emb=None, has_face: bool = True) -> dict:
     """Kembalikan {semantic, emotion, meme} via CLIP zero-shot.
     'unknown' kalau: model absen, ATAU confidence top-1 di bawah ambang per
     label-set, ATAU (utk emotion) tak ada wajah terdeteksi di scene (emosi
-    tanpa wajah = noise, bukan sinyal -- lihat caller faces.analyze_framing)."""
+    tanpa wajah = noise, bukan sinyal -- lihat caller faces.analyze_framing).
+    Terima SALAH SATU img_emb (sudah di-encode, lihat encode_image()) ATAU
+    image_bgr mentah -- pipeline.py WAJIB pakai img_emb (dibagi dgn
+    best_matching_word(), 1x encode per frame bukan 2x)."""
     global _had_classify_error
-    if image_bgr is None or not available():
+    if not available():
         return {"semantic": "unknown", "emotion": "unknown", "meme": "unknown"}
+    if img_emb is None:
+        if image_bgr is None:
+            return {"semantic": "unknown", "emotion": "unknown", "meme": "unknown"}
+        img_emb = encode_image(image_bgr)
+        if img_emb is None:
+            return {"semantic": "unknown", "emotion": "unknown", "meme": "unknown"}
     try:
-        res = _zero_shot_all(image_bgr, {
+        res = _zero_shot_all(img_emb, {
             "semantic": SEMANTIC_LABELS,
             "emotion": EMOTION_LABELS,
             "meme": MEME_LABELS,

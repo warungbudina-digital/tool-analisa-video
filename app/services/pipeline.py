@@ -4,9 +4,9 @@ import os
 import time
 
 from app.models import (AnalyzeResponse, FramingData, LightingData, SceneAnalysis,
-                         SubtitleStyle, ViralAnalysis)
-from app.services import (asr, audio, faces, hook as hook_mod, lighting, motion, probe,
-                          scene, semantic)
+                         SubtitleSegment, SubtitleStyle, ViralAnalysis)
+from app.services import (asr, audio, faces, hook as hook_mod, keyword_highlight,
+                          lighting, motion, probe, scene, semantic)
 from app.services.frames import grab_frames
 
 ANALYZER_VERSION = "0.1.0"
@@ -14,6 +14,13 @@ ANALYZER_VERSION = "0.1.0"
 
 def _ms(t0: float) -> int:
     return int((time.perf_counter() - t0) * 1000)
+
+
+def _overlapping_subtitle_text(segments: list[SubtitleSegment], start: float, end: float) -> str:
+    """Gabungkan teks subtitle yg rentang waktunya tumpang-tindih dgn [start,end]
+    scene ini -- subtitle_segments dihitung sekali utk seluruh video (independen
+    dari scene-detection), jadi perlu dicocokkan via overlap waktu, bukan indeks."""
+    return " ".join(s.text for s in segments if s.start < end and s.end > start)
 
 
 def _aspect_ratio(w: int, h: int) -> str:
@@ -32,6 +39,7 @@ def analyze(video_path: str, run_asr: bool | None = None,
             run_semantic: bool | None = None, language: str | None = None) -> AnalyzeResponse:
     warnings: list[str] = []
     timings: dict[str, int] = {}
+    semantic.reset_error_flags()  # worker lintas-request -- lihat semantic.reset_error_flags
 
     t = time.perf_counter()
     meta = probe.probe(video_path)
@@ -55,6 +63,24 @@ def analyze(video_path: str, run_asr: bool | None = None,
     if run_semantic and not semantic.available():
         warnings.append("semantic_requested_but_unavailable")
 
+    # ASR dipindah ke SINI (sebelum scenes_loop, dulu sesudah) supaya subtitle_segments
+    # sudah ada saat scene diproses -- dibutuhkan utk keyword_highlight (cari kata
+    # subtitle yg overlap scene ini). Hasil akhir identik, cuma urutan eksekusi
+    # berubah (timings_ms tetap mengukur hal yg sama, cuma posisi key beda).
+    subtitle_segments: list[SubtitleSegment] = []
+    subtitle_style = SubtitleStyle()
+    language_used = None
+    if do_asr and meta.has_audio:
+        t = time.perf_counter()
+        subtitle_segments, subtitle_style, language_used = asr.transcribe(video_path, language=language)
+        timings["asr"] = _ms(t)
+    elif do_asr and not meta.has_audio:
+        warnings.append("asr_skipped_no_audio")
+
+    # Butuh CLIP (do_sem) UTK scoring + subtitle NYATA (bukan cuma do_asr -- video
+    # tanpa audio/subtitle kosong tetap do_asr=True tapi nol teks utk dicocokkan).
+    do_keyword = do_sem and bool(subtitle_segments)
+
     t = time.perf_counter()
     scene_out: list[SceneAnalysis] = []
     prev_end = 0.0
@@ -66,10 +92,17 @@ def analyze(video_path: str, run_asr: bool | None = None,
         rms = audio.mean_rms(sc.start, sc.end, aud.rms_times, aud.rms_values)
 
         sem = {"semantic": "unknown", "emotion": "unknown", "meme": "unknown"}
+        hl_word, hl_conf = None, None
         if do_sem:
             mid = grab_frames(video_path, [(sc.start + sc.end) / 2.0], max_w=480)
             if mid:
-                sem = semantic.classify_scene(mid[0][2], has_face=bool(fr["faces"]))
+                img_emb = semantic.encode_image(mid[0][2])  # 1x encode, dibagi 2 jalur di bawah
+                sem = semantic.classify_scene(img_emb=img_emb, has_face=bool(fr["faces"]))
+                if do_keyword:
+                    text = _overlapping_subtitle_text(subtitle_segments, sc.start, sc.end)
+                    hit = keyword_highlight.highlight_for_scene(img_emb, text)
+                    if hit:
+                        hl_word, hl_conf = hit
 
         hook = hook_mod.hook_strength(
             index=i, duration=sc.duration, motion=mot["motion"], rms=rms,
@@ -84,21 +117,15 @@ def analyze(video_path: str, run_asr: bool | None = None,
             framing=FramingData(faces=fr["faces"], speaker_position=fr["speaker_position"]),
             lighting=LightingData(**lig),
             hook_strength=hook,
+            highlighted_word=hl_word,
+            highlighted_word_conf=hl_conf,
         ))
         prev_end = sc.end
     timings["scenes_loop"] = _ms(t)
     if do_sem and semantic.had_classify_error():
         warnings.append("semantic_classify_failed")
-
-    subtitle_segments = []
-    subtitle_style = SubtitleStyle()
-    language_used = None
-    if do_asr and meta.has_audio:
-        t = time.perf_counter()
-        subtitle_segments, subtitle_style, language_used = asr.transcribe(video_path, language=language)
-        timings["asr"] = _ms(t)
-    elif do_asr and not meta.has_audio:
-        warnings.append("asr_skipped_no_audio")
+    if do_keyword and semantic.had_keyword_error():
+        warnings.append("keyword_highlight_failed")
 
     analysis = ViralAnalysis(
         video=os.path.basename(video_path),

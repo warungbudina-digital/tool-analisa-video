@@ -46,6 +46,13 @@ class SceneAnalysis(BaseModel):
     framing: FramingData = Field(default_factory=FramingData)
     lighting: LightingData = Field(default_factory=LightingData)
     hook_strength: str = "weak_hook"
+    # Kata dari subtitle (overlap waktu dgn scene ini) yg paling cocok SECARA
+    # VISUAL dgn frame scene itu menurut CLIP (lihat keyword_highlight.py) --
+    # beda dari semantic/emotion/meme: bukan klasifikasi ke label tetap, tapi
+    # skor CLIP thd kata2 YG BENAR ADA di transkrip video itu sendiri. None
+    # kalau tak ada subtitle overlap / tak ada kandidat visual yg cukup yakin.
+    highlighted_word: str | None = None
+    highlighted_word_conf: float | None = None
 
 
 class ViralAnalysis(BaseModel):
